@@ -430,7 +430,7 @@ function screen(rgba, width, height) {
       const bytes = zlib.length + chunks;
       if (best === null || bytes < best.bytes) {
         if (best !== null) spare = best.data;
-        best = { form, choice, data, bytes };
+        best = { form, choice, data, zlib, bytes };
       } else spare = data;
     }
   }
@@ -473,9 +473,7 @@ class BitWriter {
     while (this.nbits >= 8) { this.bytes.push(this.acc & 0xff); this.acc >>>= 8; this.nbits -= 8; }
   }
   code(code, len) {
-    let rev = 0;
-    for (let i = 0; i < len; i++) rev = (rev << 1) | ((code >> i) & 1);
-    this.bits(rev, len);
+    this.bits(code, len);
   }
   align() { if (this.nbits > 0) { this.bytes.push(this.acc & 0xff); this.acc = 0; this.nbits = 0; } }
   result() { this.align(); return Uint8Array.from(this.bytes); }
@@ -532,9 +530,12 @@ function buildLengths(freq, maxLen) {
     const k = kraft();
     if (k === target) return lengths;
     if (k > target) {
-      let done = false;
-      for (const s of byFreqAsc) if (lengths[s] < maxLen) { lengths[s]++; done = true; break; }
-      if (!done) return null;
+      let bestS = -1; let bestLen = 0;
+      for (const s of byFreqAsc) {
+        if (lengths[s] < maxLen && lengths[s] > bestLen) { bestLen = lengths[s]; bestS = s; }
+      }
+      if (bestS < 0) return null;
+      lengths[bestS]++;
     } else {
       let done = false;
       for (const s of byFreqDesc) {
@@ -564,7 +565,15 @@ function canonicalCodes(lengths) {
   const codes = new Uint32Array(n);
   for (let i = 0; i < n; i++) {
     const len = lengths[i];
-    if (len > 0) { codes[i] = nextCode[len]; nextCode[len]++; }
+    if (len > 0) {
+      // Simpan codeword sudah di-reverse (deflate menulis kode Huffman
+      // MSB-first ke dalam stream bit LSB-first): w.code tinggal w.bits.
+      let rev = 0;
+      const c = nextCode[len];
+      for (let b = 0; b < len; b++) rev = (rev << 1) | ((c >> b) & 1);
+      codes[i] = rev;
+      nextCode[len]++;
+    }
   }
   return { codes, lengths };
 }
@@ -631,16 +640,6 @@ function computeMatches(data, maxChain) {
 
 const MIN_MATCH = 3;
 
-function candidateLengths(maxLen) {
-  const out = [];
-  for (let c = 0; c < 29; c++) {
-    const hi = c === 28 ? 258 : LEN_BASE[c + 1] - 1;
-    if (LEN_BASE[c] > maxLen) break;
-    out.push(Math.min(maxLen, hi));
-  }
-  return out;
-}
-
 function optimalParse(data, matches, costLit, costDist) {
   const n = data.length;
   const { mLen, mDist } = matches;
@@ -659,9 +658,11 @@ function optimalParse(data, matches, costLit, costDist) {
       const dc = distCode(mDist[i]);
       const dcost = costDist[dc] + DIST_EXTRA[dc];
       const base = cost[i] + dcost;
-      for (const l of candidateLengths(ml)) {
-        const lcode = LEN_CODE[l];
-        const cc = base + costLit[257 + lcode] + LEN_EXTRA[lcode];
+      for (let c = 0; c < 29; c++) {
+        if (LEN_BASE[c] > ml) break;
+        const hi = c === 28 ? 258 : LEN_BASE[c + 1] - 1;
+        const l = ml < hi ? ml : hi;
+        const cc = base + costLit[257 + c] + LEN_EXTRA[c];
         if (cc < cost[i + l]) { cost[i + l] = cc; prev[i + l] = i; choice[i + l] = l; choiceDist[i + l] = mDist[i]; }
       }
     }
@@ -729,6 +730,62 @@ function writeTokens(w, tokens, litC, distC) {
   w.code(litC.codes[256], litC.lengths[256]);
 }
 
+// Hitung bit eksak satu blok dari frekuensi token (tanpa menulis bit):
+// fixed = 3 bit header + Σ freq * panjang kode fixed (+ extra);
+// dynamic = 3 + header dinamis (HLIT/HDIST/HCLEN + panjang kode-length +
+// urutan RLE) + Σ freq * panjang kode dynamic (+ extra).
+// Harus sama persis dengan encodeBlockInto (probeF/probeD).
+function blockBitsFromFreq(litFreq, distFreq) {
+  let fixed = 3;
+  for (let s = 0; s < 288; s++) {
+    const f = litFreq[s];
+    if (f) fixed += f * FIXED_LIT_LEN[s];
+  }
+  for (let c = 0; c < 29; c++) {
+    const f = litFreq[257 + c];
+    if (f) fixed += f * LEN_EXTRA[c];
+  }
+  let hasDist = false;
+  for (let dc = 0; dc < 30; dc++) {
+    const f = distFreq[dc];
+    if (f) { hasDist = true; fixed += f * (5 + DIST_EXTRA[dc]); }
+  }
+  const litLen = buildLengths(litFreq, 15);
+  if (!litLen) return { fixed, dyn: Infinity };
+  const distLen = hasDist ? buildLengths(distFreq, 15) : null;
+  if (hasDist && !distLen) return { fixed, dyn: Infinity };
+  let hlit = 31;
+  while (hlit > 0 && litLen[256 + hlit] === 0) hlit--;
+  let hdist = 1;
+  if (hasDist) { hdist = 32; while (hdist > 1 && distLen[hdist - 1] === 0) hdist--; }
+  const litLens = litLen.slice(0, 257 + hlit);
+  const distLens = hasDist ? distLen.slice(0, hdist) : new Uint8Array([1]);
+  const allLens = [...litLens, ...distLens];
+  const seq = rleCodeLengths(allLens);
+  const clFreq = new Float64Array(19);
+  for (const e of seq) clFreq[e.sym]++;
+  const clLen = buildLengths(clFreq, 7);
+  if (!clLen) return { fixed, dyn: Infinity };
+  const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+  let hclen = 19;
+  while (hclen > 4 && clLen[CL_ORDER[hclen - 1]] === 0) hclen--;
+  let dyn = 3 + 5 + 5 + 4 + 3 * hclen;
+  for (const e of seq) dyn += clLen[e.sym] + (e.bits || 0);
+  for (let s = 0; s < 288; s++) {
+    const f = litFreq[s];
+    if (f) dyn += f * litLen[s];
+  }
+  for (let c = 0; c < 29; c++) {
+    const f = litFreq[257 + c];
+    if (f) dyn += f * LEN_EXTRA[c];
+  }
+  for (let dc = 0; dc < 30; dc++) {
+    const f = distFreq[dc];
+    if (f) dyn += f * (distLen[dc] + DIST_EXTRA[dc]);
+  }
+  return { fixed, dyn };
+}
+
 function encodeBlockInto(w, tokens, useDynamic, isFinal) {
   const startBits = w.bytes.length * 8 + w.nbits;
   const { litFreq, distFreq } = tokenFreq(tokens);
@@ -773,7 +830,7 @@ function encodeBlockInto(w, tokens, useDynamic, isFinal) {
 
 // Deflate optimal: blok 256 KiB, 2 iterasi DP (biaya fixed lalu dynamic),
 // tiap blok pilih fixed/dynamic termurah; safety net zlib level 9.
-function deflateOptimal(data) {
+function deflateOptimal(data, z6) {
   const MAX_CHAIN = 16;
   const BLOCK = 262144;
   const NUM_ITER = 2;
@@ -802,11 +859,9 @@ function deflateOptimal(data) {
         : Array.from(FIXED_DIST_LEN, (l) => l);
       tokens = optimalParse(chunk, matches, costLit, costDist);
     }
-    const probeF = new BitWriter();
-    const bitsF = encodeBlockInto(probeF, tokens, false, isFinal);
-    const probeD = new BitWriter();
-    const bitsD = encodeBlockInto(probeD, tokens, true, isFinal);
-    const useDyn = bitsD >= 0 && bitsD < bitsF;
+    const { litFreq, distFreq } = tokenFreq(tokens);
+    const { fixed: bitsF, dyn: bitsD } = blockBitsFromFreq(litFreq, distFreq);
+    const useDyn = bitsD < bitsF;
     encodeBlockInto(w, tokens, useDyn, isFinal);
     pos = end;
   }
@@ -819,33 +874,9 @@ function deflateOptimal(data) {
   out[body.length + 2] = (adler >>> 8) & 0xff;
   out[body.length + 3] = adler & 0xff;
   const z9 = deflateSync(data, { level: 9, memLevel: 9 });
-  return out.length <= z9.length ? out : z9;
-}
-
-// ============================== Main ==============================
-// PNG darurat (stored, tak terkompresi) bila alur utama gagal — supaya
-// setiap instance tetap terjawab dengan piksel yang benar.
-function storedPng(rgba, width, height) {
-  const stride = width * 4;
-  const raw = new Uint8Array(height * (stride + 1));
-  for (let y = 0; y < height; y++) raw.set(rgba.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
-  const blocks = Math.max(1, Math.ceil(raw.length / 65535));
-  const z = new Uint8Array(2 + raw.length + 5 * blocks + 4);
-  z[0] = 0x78; z[1] = 0x01;
-  let at = 2;
-  for (let k = 0; k < blocks; k++) {
-    const from = k * 65535;
-    const len = Math.min(65535, raw.length - from);
-    z[at] = k === blocks - 1 ? 1 : 0;
-    z[at + 1] = len & 0xff;
-    z[at + 2] = len >>> 8;
-    z[at + 3] = ~len & 0xff;
-    z[at + 4] = (~len >>> 8) & 0xff;
-    z.set(raw.subarray(from, from + len), at + 5);
-    at += 5 + len;
-  }
-  new DataView(z.buffer).setUint32(at, adler32(raw));
-  return pngOf([['IHDR', ihdrOf(width, height, 6)], ['IDAT', z], ['IEND', new Uint8Array(0)]]);
+  let best = out.length <= z9.length ? out : z9;
+  if (z6 && z6.length < best.length) best = z6;
+  return best;
 }
 
 function processOne(inputDir, id) {
@@ -853,8 +884,8 @@ function processOne(inputDir, id) {
   const bytes = new Uint8Array(readFileSync(inPath));
   const img = decodePng(bytes);
   if (!img.ok) throw new Error(id + ': ' + img.why);
-  const { form, data } = screen(img.rgba, img.width, img.height);
-  const idat = deflateOptimal(data);
+  const { form, data, zlib } = screen(img.rgba, img.width, img.height);
+  const idat = deflateOptimal(data, zlib);
   return pngOfForm(img.width, img.height, form, idat);
 }
 
