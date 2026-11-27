@@ -578,64 +578,149 @@ function canonicalCodes(lengths) {
   return { codes, lengths };
 }
 
-// Pencari kecocokan: rantai hash 3-byte, penyisipan malas.
+// Pencari kecocokan Pareto (gaya Zopfli): untuk tiap posisi, frontier
+// (len, dist) yang tidak terdominasi — (l, d) masuk bila tidak ada
+// (l' >= l, d' <= d). same[] = panjang run byte identik dari i;
+// runB/runR = LCP suffix i dengan suffix i-bpp / i-rowStride (probe O(1)
+// untuk dist bpp & rowStride). Rantai ganda: prev (posisi biasa) dan prev2
+// (posisi run, kunci h2 = (same[i]&255) ^ h) — rantai run melompati interior
+// run dalam O(1). Semua kandidat diverifikasi byte-per-byte; precheck
+// end-byte memakai bestLen rantai saja (urutan kunjungan dist-naik membuat
+// kandidat yang ter-skip pasti terdominasi).
 const HASH_SIZE = 1 << 15;
 const HASH_MASK = HASH_SIZE - 1;
 const WINDOW = 32768;
 const MAX_MATCH_LEN = 258;
 
-class Matcher {
-  constructor(data) {
-    this.data = data;
-    this.n = data.length;
-    this.head = new Int32Array(HASH_SIZE).fill(-1);
-    this.prev = new Int32Array(this.n);
-  }
-  hashAt(i) {
-    const d = this.data;
-    if (i + 2 >= this.n) return 0;
-    return ((((d[i] << 5) ^ d[i + 1]) << 5) ^ d[i + 2]) & HASH_MASK;
-  }
-  insert(i) {
-    const h = this.hashAt(i);
-    this.prev[i] = this.head[h];
-    this.head[h] = i;
-  }
-  longest(i, maxLen, maxChain) {
-    const d = this.data; const n = this.n;
-    if (i + 3 > n) return { len: 0, dist: 0 };
-    const h = this.hashAt(i);
-    let bestLen = 0; let bestDist = 0;
-    let cand = this.head[h];
-    let chain = 0;
-    const limit = i - WINDOW;
-    const maxL = Math.min(maxLen, n - i);
-    while (cand >= 0 && chain < maxChain) {
-      if (cand < limit) break;
-      let l = 0;
-      while (l < maxL && d[cand + l] === d[i + l]) l++;
-      if (l > bestLen) {
-        bestLen = l; bestDist = i - cand;
-        if (l >= maxL) break;
-      }
-      cand = this.prev[cand];
-      chain++;
-    }
-    return { len: bestLen, dist: bestDist };
-  }
+function hash3(d, i) {
+  return (((d[i] * 2654435761) ^ (d[i + 1] * 2246822519) ^ (d[i + 2] * 3266489917)) >>> 17) & HASH_MASK;
 }
 
-function computeMatches(data, maxChain) {
+// Sisip (l, dd) ke frontier (fLen/fDist, jumlah f, terurut len & dist naik).
+// Kembalikan jumlah frontier baru.
+function paretoInsert(fLen, fDist, f, l, dd) {
+  if (f > 0 && fLen[f - 1] >= l && fDist[f - 1] <= dd) return f; // didominasi titik terpanjang
+  let j = 0;
+  while (j < f && fLen[j] < l) j++;
+  if (j < f && fLen[j] === l && fDist[j] <= dd) return f; // len sama, dist tidak lebih baik
+  let end = j;
+  if (j < f && fLen[j] === l) end = j + 1; // titik len-sama (dist lebih buruk) ikut terhapus
+  let p = 0;
+  while (p < end && fDist[p] < dd) p++;
+  const rem = end - p;
+  if (rem > 0) {
+    for (let t = end; t < f; t++) { fLen[t - rem] = fLen[t]; fDist[t - rem] = fDist[t]; }
+    f -= rem;
+  }
+  for (let t = f; t > p; t--) { fLen[t] = fLen[t - 1]; fDist[t] = fDist[t - 1]; }
+  fLen[p] = l; fDist[p] = dd;
+  return f + 1;
+}
+
+function computeMatches(data, maxChain, bpp, rowStride) {
   const n = data.length;
+  const d = data;
+  const same = new Int32Array(n + 1);
+  for (let i = n - 1; i >= 0; i--) same[i] = (i + 1 < n && d[i] === d[i + 1]) ? same[i + 1] + 1 : 1;
+  let runB = null;
+  if (bpp > 1) {
+    runB = new Int32Array(n + 1);
+    for (let i = n - 1; i >= 0; i--) runB[i] = (i >= bpp && d[i] === d[i - bpp]) ? runB[i + 1] + 1 : 0;
+  }
+  let runR = null;
+  if (rowStride > 0 && rowStride <= WINDOW) {
+    runR = new Int32Array(n + 1);
+    for (let i = n - 1; i >= 0; i--) runR[i] = (i >= rowStride && d[i] === d[i - rowStride]) ? runR[i + 1] + 1 : 0;
+  }
+  const head = new Int32Array(HASH_SIZE).fill(-1);
+  const head2 = new Int32Array(HASH_SIZE).fill(-1);
+  const prev = new Int32Array(WINDOW).fill(-1);
+  const prev2 = new Int32Array(WINDOW).fill(-1);
   const mLen = new Int32Array(n);
   const mDist = new Int32Array(n);
-  const matcher = new Matcher(data);
+  const pOff = new Int32Array(n + 1);
+  const allPL = [];
+  const allPD = [];
+  const cLen = new Int32Array(80);
+  const cDist = new Int32Array(80);
+  const fLen = new Int32Array(80);
+  const fDist = new Int32Array(80);
   for (let i = 0; i < n; i++) {
-    const m = matcher.longest(i, MAX_MATCH_LEN, maxChain);
-    mLen[i] = m.len; mDist[i] = m.dist;
-    matcher.insert(i);
+    const maxL = Math.min(MAX_MATCH_LEN, n - i);
+    pOff[i] = allPL.length;
+    if (maxL < 3) continue;
+    let cc = 0;
+    const addCand = (len, dist) => { if (len >= 3 && cc < 80) { cLen[cc] = len; cDist[cc] = dist; cc++; } };
+    let skipRest = false;
+    // Probe dist = 1 (O(1) via same[]).
+    if (i > 0 && d[i - 1] === d[i]) {
+      const l1 = same[i] < maxL ? same[i] : maxL;
+      addCand(l1, 1);
+      if (l1 >= maxL) skipRest = true; // (maxL, 1) mendominasi segalanya
+    }
+    if (!skipRest) {
+      // Probe dist = bpp (O(1) via runB).
+      if (runB !== null && i >= bpp) {
+        const lb = runB[i] < maxL ? runB[i] : maxL;
+        addCand(lb, bpp);
+      }
+      // Probe dist = rowStride (O(1) via runR).
+      if (runR !== null && i >= rowStride) {
+        const lr = runR[i] < maxL ? runR[i] : maxL;
+        addCand(lr, rowStride);
+      }
+      // Rantai hash (primer untuk posisi biasa, sekunder untuk posisi run).
+      const isRun = same[i] >= 3;
+      const h = hash3(d, i);
+      let cand;
+      let parr;
+      if (isRun) {
+        const h2 = ((same[i] & 0xff) ^ h) & HASH_MASK;
+        cand = head2[h2];
+        parr = prev2;
+      } else {
+        cand = head[h];
+        parr = prev;
+      }
+      const limit = i - WINDOW;
+      let chain = 0;
+      let bestChain = 0;
+      while (cand >= 0 && chain < maxChain) {
+        if (cand < limit) break;
+        if (d[cand + bestChain] === d[i + bestChain]) {
+          let l = 0;
+          if (bestChain >= 3 && d[cand] === d[i] && d[cand + 1] === d[i + 1] && d[cand + 2] === d[i + 2]) {
+            l = same[cand] < same[i] ? same[cand] : same[i];
+            if (l > maxL) l = maxL;
+          }
+          while (l < maxL && d[cand + l] === d[i + l]) l++;
+          if (l >= 3) {
+            addCand(l, i - cand);
+            if (l > bestChain) { bestChain = l; if (l >= maxL) break; }
+          }
+        }
+        cand = parr[cand & 32767];
+        chain++;
+      }
+    }
+    // Reduksi kandidat ke frontier Pareto.
+    let f = 0;
+    for (let k = 0; k < cc; k++) f = paretoInsert(fLen, fDist, f, cLen[k], cDist[k]);
+    for (let k = 0; k < f; k++) { allPL.push(fLen[k]); allPD.push(fDist[k]); }
+    if (f > 0) { mLen[i] = fLen[f - 1]; mDist[i] = fDist[f - 1]; }
+    // Sisip posisi ini ke rantai (setelah dicari, supaya tidak cocok dengan diri sendiri).
+    const h = hash3(d, i);
+    if (same[i] >= 3) {
+      const h2 = ((same[i] & 0xff) ^ h) & HASH_MASK;
+      prev2[i & 32767] = head2[h2];
+      head2[h2] = i;
+    } else {
+      prev[i & 32767] = head[h];
+      head[h] = i;
+    }
   }
-  return { mLen, mDist };
+  pOff[n] = allPL.length;
+  return { mLen, mDist, pLen: Uint16Array.from(allPL), pDist: Uint16Array.from(allPD), pOff };
 }
 
 const MIN_MATCH = 3;
@@ -830,15 +915,15 @@ function encodeBlockInto(w, tokens, useDynamic, isFinal) {
 
 // Deflate optimal: blok 256 KiB, 2 iterasi DP (biaya fixed lalu dynamic),
 // tiap blok pilih fixed/dynamic termurah; safety net zlib level 9.
-function deflateOptimal(data, z6) {
-  const MAX_CHAIN = 16;
+function deflateOptimal(data, z6, bpp, rowStride) {
+  const MAX_CHAIN = 64;
   const BLOCK = 262144;
   const NUM_ITER = 2;
   const w = new BitWriter();
   w.bits(0x78, 8);
   w.bits(0x9c, 8);
   const n = data.length;
-  const allMatches = computeMatches(data, MAX_CHAIN);
+  const allMatches = computeMatches(data, MAX_CHAIN, bpp, rowStride);
   let pos = 0;
   while (pos < n) {
     const end = Math.min(n, pos + BLOCK);
@@ -885,7 +970,7 @@ function processOne(inputDir, id) {
   const img = decodePng(bytes);
   if (!img.ok) throw new Error(id + ': ' + img.why);
   const { form, data, zlib } = screen(img.rgba, img.width, img.height);
-  const idat = deflateOptimal(data, zlib);
+  const idat = deflateOptimal(data, zlib, form.bpp, img.width * form.bpp + 1);
   return pngOfForm(img.width, img.height, form, idat);
 }
 
