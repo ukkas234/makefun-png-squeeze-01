@@ -460,6 +460,13 @@ function distCode(d) {
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (DIST_BASE[mid] <= d) lo = mid; else hi = mid - 1; }
   return lo;
 }
+// LUT eksak kode jarak untuk dist 1..32768 (ganti binary search distCode di DP).
+const DIST_CODE_LUT = new Uint8Array(32769);
+for (let c = 0; c < 30; c++) {
+  const lo = DIST_BASE[c];
+  const hi = c === 29 ? 32768 : DIST_BASE[c + 1] - 1;
+  for (let d = lo; d <= hi; d++) DIST_CODE_LUT[d] = c;
+}
 const FIXED_LIT_LEN = new Uint8Array(288);
 for (let i = 0; i < 288; i++) FIXED_LIT_LEN[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
 const FIXED_DIST_LEN = new Uint8Array(32).fill(5);
@@ -720,36 +727,101 @@ function computeMatches(data, maxChain, bpp, rowStride) {
     }
   }
   pOff[n] = allPL.length;
-  return { mLen, mDist, pLen: Uint16Array.from(allPL), pDist: Uint16Array.from(allPD), pOff };
+  return { mLen, mDist, same, pLen: Uint16Array.from(allPL), pDist: Uint16Array.from(allPD), pOff };
 }
 
 const MIN_MATCH = 3;
 
-function optimalParse(data, matches, costLit, costDist) {
+// Biaya entropi Shannon teredam (gaya Zopfli): simbol terlihat
+// max(1, log2(sum) - log2(freq)), tak terlihat log2(sum) + 2.
+// costDist tetap fixed bila blok tanpa match (sumDist 0).
+function entropyCosts(litFreq, distFreq) {
+  let sumLit = 0;
+  for (let s = 0; s < 288; s++) sumLit += litFreq[s];
+  const logSumL = Math.log2(sumLit);
+  const lit = new Float64Array(288);
+  for (let s = 0; s < 288; s++) {
+    const f = litFreq[s];
+    lit[s] = f > 0 ? Math.max(1, logSumL - Math.log2(f)) : logSumL + 2;
+  }
+  let sumDist = 0;
+  for (let c = 0; c < 30; c++) sumDist += distFreq[c];
+  let dist;
+  if (sumDist === 0) {
+    dist = new Float64Array(FIXED_DIST_LEN.slice(0, 30));
+  } else {
+    const logSumD = Math.log2(sumDist);
+    dist = new Float64Array(30);
+    for (let c = 0; c < 30; c++) {
+      const f = distFreq[c];
+      dist[c] = f > 0 ? Math.max(1, logSumD - Math.log2(f)) : logSumD + 2;
+    }
+  }
+  return { lit, dist };
+}
+
+// DP optimal parsing atas frontier Pareto (len, dist) per posisi:
+// tiap entri (ml_j, dist_j) memberi jarak minimum eksak untuk semua
+// panjang l dalam (ml_{j-1}, ml_j]. Biaya panjang/dist dihitung sekali
+// per parse (lFullCost / dFullCost). Pruning aman di run-258:
+//  - mode 1: frontier (258,1) + same[g] >= 516 -> hanya l = 258;
+//  - mode 2: ml terakhir 258 dan g+258 punya match-258 dengan dist <=
+//    dist terakhir -> hanya ujung tiap segmen Pareto.
+// `base` = offset global chunk di data penuh; `same` = run lengths global.
+function optimalParse(data, matches, base, costLit, costDist, same) {
   const n = data.length;
-  const { mLen, mDist } = matches;
+  const { mLen, mDist, pLen, pDist, pOff } = matches;
   const INF = 1e18;
   const cost = new Float64Array(n + 1).fill(INF);
   const prev = new Int32Array(n + 1);
   const choice = new Int32Array(n + 1);
   const choiceDist = new Int32Array(n + 1);
+  const lFullCost = new Float64Array(259);
+  for (let l = 3; l <= 258; l++) lFullCost[l] = costLit[257 + LEN_CODE[l]] + LEN_EXTRA[LEN_CODE[l]];
+  const dFullCost = new Float64Array(30);
+  for (let dc = 0; dc < 30; dc++) dFullCost[dc] = costDist[dc] + DIST_EXTRA[dc];
   cost[0] = 0;
   for (let i = 0; i < n; i++) {
-    if (cost[i] === INF) continue;
-    const lc = cost[i] + costLit[data[i]];
+    const ci = cost[i];
+    if (ci === INF) continue;
+    const lc = ci + costLit[data[i]];
     if (lc < cost[i + 1]) { cost[i + 1] = lc; prev[i + 1] = i; choice[i + 1] = 0; }
-    const ml = Math.min(mLen[i], n - i);
-    if (ml >= MIN_MATCH) {
-      const dc = distCode(mDist[i]);
-      const dcost = costDist[dc] + DIST_EXTRA[dc];
-      const base = cost[i] + dcost;
-      for (let c = 0; c < 29; c++) {
-        if (LEN_BASE[c] > ml) break;
-        const hi = c === 28 ? 258 : LEN_BASE[c + 1] - 1;
-        const l = ml < hi ? ml : hi;
-        const cc = base + costLit[257 + c] + LEN_EXTRA[c];
-        if (cc < cost[i + l]) { cost[i + l] = cc; prev[i + l] = i; choice[i + l] = l; choiceDist[i + l] = mDist[i]; }
+    const g = base + i;
+    const p0 = pOff[g], p1 = pOff[g + 1];
+    if (p1 <= p0) continue;
+    const lastLen = pLen[p1 - 1];
+    const maxL = Math.min(lastLen, n - i);
+    if (maxL < MIN_MATCH) continue;
+    // Tentukan mode pruning.
+    let mode = 0;
+    if (pLen[p0] === 258 && pDist[p0] === 1 && same[g] >= 516 && maxL === 258) mode = 1;
+    else if (lastLen === 258) {
+      const g2 = g + 258;
+      if (g2 < same.length - 1 && mLen[g2] === 258 && mDist[g2] <= pDist[p1 - 1]) mode = 2;
+    }
+    if (mode === 1) {
+      const cc = ci + lFullCost[258] + dFullCost[0];
+      if (cc < cost[i + 258]) { cost[i + 258] = cc; prev[i + 258] = i; choice[i + 258] = 258; choiceDist[i + 258] = 1; }
+      continue;
+    }
+    let prevL = 0;
+    for (let e = p0; e < p1; e++) {
+      const ml = pLen[e] < maxL ? pLen[e] : maxL;
+      if (ml <= prevL) { prevL = ml; continue; }
+      const baseCost = ci + dFullCost[DIST_CODE_LUT[pDist[e]]];
+      if (mode === 2) {
+        const cc = baseCost + lFullCost[ml];
+        if (cc < cost[i + ml]) { cost[i + ml] = cc; prev[i + ml] = i; choice[i + ml] = ml; choiceDist[i + ml] = pDist[e]; }
+      } else {
+        // Panjang match deflate minimal 3 — jangan pernah relax l = 1..2
+        // sebagai match (LEN_CODE[1..2] = 0 akan ter-encode sebagai len 3!).
+        for (let l = Math.max(prevL + 1, MIN_MATCH); l <= ml; l++) {
+          const cc = baseCost + lFullCost[l];
+          if (cc < cost[i + l]) { cost[i + l] = cc; prev[i + l] = i; choice[i + l] = l; choiceDist[i + l] = pDist[e]; }
+        }
       }
+      prevL = ml;
+      if (ml >= maxL) break;
     }
   }
   const tokens = [];
@@ -913,12 +985,13 @@ function encodeBlockInto(w, tokens, useDynamic, isFinal) {
   return (w.bytes.length * 8 + w.nbits) - startBits;
 }
 
-// Deflate optimal: blok 256 KiB, 2 iterasi DP (biaya fixed lalu dynamic),
-// tiap blok pilih fixed/dynamic termurah; safety net zlib level 9.
+// Deflate optimal: blok 256 KiB, 5 iterasi DP (fixed lalu entropi teredam),
+// tiap iterasi dilacak bit eksaknya (termasuk tokens_0 untuk fixed);
+// blok di-encode dengan iterasi + jenis termurah; safety net zlib level 9.
 function deflateOptimal(data, z6, bpp, rowStride) {
   const MAX_CHAIN = 64;
   const BLOCK = 262144;
-  const NUM_ITER = 2;
+  const NUM_ITER = 5;
   const w = new BitWriter();
   w.bits(0x78, 8);
   w.bits(0x9c, 8);
@@ -929,25 +1002,31 @@ function deflateOptimal(data, z6, bpp, rowStride) {
     const end = Math.min(n, pos + BLOCK);
     const chunk = data.subarray(pos, end);
     const isFinal = end >= n;
-    const matches = { mLen: allMatches.mLen.subarray(pos, end), mDist: allMatches.mDist.subarray(pos, end) };
-    const costLitF = Array.from(FIXED_LIT_LEN, (l) => l);
-    const costDistF = Array.from(FIXED_DIST_LEN, (l) => l);
-    let tokens = optimalParse(chunk, matches, costLitF, costDistF);
-    for (let it = 1; it < NUM_ITER; it++) {
+    let costLit = FIXED_LIT_LEN;
+    let costDist = FIXED_DIST_LEN;
+    let prevCostLit = null;
+    let prevCostDist = null;
+    let bestBits = Infinity;
+    let bestTok = null;
+    let bestDyn = false;
+    for (let it = 0; it < NUM_ITER; it++) {
+      const tokens = optimalParse(chunk, allMatches, pos, costLit, costDist, allMatches.same);
       const { litFreq, distFreq } = tokenFreq(tokens);
-      const litLen = buildLengths(litFreq, 15);
-      if (!litLen) break;
-      const distLen = distFreq.some((f) => f > 0) ? buildLengths(distFreq, 15) : null;
-      const costLit = Array.from(litLen, (l) => (l === 0 ? 15 : l));
-      const costDist = distLen
-        ? Array.from(distLen, (l) => (l === 0 ? 15 : l))
-        : Array.from(FIXED_DIST_LEN, (l) => l);
-      tokens = optimalParse(chunk, matches, costLit, costDist);
+      const { fixed, dyn } = blockBitsFromFreq(litFreq, distFreq);
+      if (fixed < bestBits) { bestBits = fixed; bestTok = tokens; bestDyn = false; }
+      if (dyn < bestBits) { bestBits = dyn; bestTok = tokens; bestDyn = true; }
+      if (it === NUM_ITER - 1) break;
+      const { lit, dist } = entropyCosts(litFreq, distFreq);
+      if (it >= 1) {
+        for (let s = 0; s < 288; s++) lit[s] = 0.6 * lit[s] + 0.4 * prevCostLit[s];
+        for (let c = 0; c < 30; c++) dist[c] = 0.6 * dist[c] + 0.4 * prevCostDist[c];
+      }
+      prevCostLit = lit;
+      prevCostDist = dist;
+      costLit = lit;
+      costDist = dist;
     }
-    const { litFreq, distFreq } = tokenFreq(tokens);
-    const { fixed: bitsF, dyn: bitsD } = blockBitsFromFreq(litFreq, distFreq);
-    const useDyn = bitsD < bitsF;
-    encodeBlockInto(w, tokens, useDyn, isFinal);
+    encodeBlockInto(w, bestTok, bestDyn, isFinal);
     pos = end;
   }
   const body = w.result();
