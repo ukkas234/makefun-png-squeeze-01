@@ -985,49 +985,172 @@ function encodeBlockInto(w, tokens, useDynamic, isFinal) {
   return (w.bytes.length * 8 + w.nbits) - startBits;
 }
 
-// Deflate optimal: blok 256 KiB, 5 iterasi DP (fixed lalu entropi teredam),
-// tiap iterasi dilacak bit eksaknya (termasuk tokens_0 untuk fixed);
-// blok di-encode dengan iterasi + jenis termurah; safety net zlib level 9.
+// ---- Adaptive greedy LZ77 block splitting (gaya Zopfli) ----
+// Token datar dari parse awal full-stream; split di batas token.
+// Biaya blok = min(fixed, dyn) eksak via blockBitsFromFreq (tiap blok
+// membawa satu simbol end-of-block 256).
+function tokensToFlat(tokens) {
+  const n = tokens.length;
+  const tLit = new Int16Array(n);   // byte 0..255, atau -1 untuk match
+  const tLen = new Uint16Array(n);  // 0 literal, len match
+  const tDist = new Uint16Array(n); // 0 literal
+  const tBytes = new Int32Array(n + 1); // posisi byte kumulatif
+  for (let i = 0; i < n; i++) {
+    const t = tokens[i];
+    if (t.lit !== undefined) { tLit[i] = t.lit; tBytes[i + 1] = tBytes[i] + 1; }
+    else { tLit[i] = -1; tLen[i] = t.len; tDist[i] = t.dist; tBytes[i + 1] = tBytes[i] + t.len; }
+  }
+  return { tLit, tLen, tDist, tBytes };
+}
+
+function tokAddFreq(flat, i, litFreq, distFreq, delta) {
+  if (flat.tLit[i] >= 0) litFreq[flat.tLit[i]] += delta;
+  else { litFreq[257 + LEN_CODE[flat.tLen[i]]] += delta; distFreq[distCode(flat.tDist[i])] += delta; }
+}
+
+function blockCostFromFreq(litFreq, distFreq) {
+  const { fixed, dyn } = blockBitsFromFreq(litFreq, distFreq);
+  return fixed < dyn ? fixed : dyn;
+}
+
+function rangeFreq(flat, a, b) {
+  const litFreq = new Float64Array(288);
+  const distFreq = new Float64Array(32);
+  for (let i = a; i < b; i++) tokAddFreq(flat, i, litFreq, distFreq, 1);
+  litFreq[256]++;
+  return { litFreq, distFreq };
+}
+
+// Cari split terbaik di blok token [a, b): 3 ronde penyempurnaan x 9 probe.
+// Tiap ronde satu pass linear dengan histogram kiri/kanan inkremental.
+function findBestSplit(flat, a, b) {
+  if (b - a < 2) return null;
+  let lo = a + 1, hi = b - 1;
+  let bestS = -1, bestSum = Infinity, bestL = 0, bestR = 0;
+  for (let round = 0; round < 3; round++) {
+    const probes = [];
+    for (let k = 0; k < 9; k++) {
+      const s = lo + Math.floor(((hi - lo + 1) * (k + 1)) / 10);
+      if (s > a && s < b && (probes.length === 0 || probes[probes.length - 1] !== s)) probes.push(s);
+    }
+    if (probes.length === 0) break;
+    probes.sort((x, y) => x - y);
+    const litL = new Float64Array(288), distL = new Float64Array(32);
+    const litR = new Float64Array(288), distR = new Float64Array(32);
+    for (let i = a; i < b; i++) tokAddFreq(flat, i, litR, distR, 1);
+    litL[256]++;
+    litR[256]++;
+    let pi = 0;
+    const lastProbe = probes[probes.length - 1];
+    for (let s = a + 1; s <= lastProbe; s++) {
+      tokAddFreq(flat, s - 1, litL, distL, 1);
+      tokAddFreq(flat, s - 1, litR, distR, -1);
+      if (probes[pi] === s) {
+        const cL = blockCostFromFreq(litL, distL);
+        const cR = blockCostFromFreq(litR, distR);
+        if (cL + cR < bestSum) { bestSum = cL + cR; bestS = s; bestL = cL; bestR = cR; }
+        pi++;
+      }
+    }
+    if (bestS < 0) break;
+    const span = Math.max(1, Math.floor((hi - lo + 1) / 10));
+    lo = Math.max(a + 1, bestS - span);
+    hi = Math.min(b - 1, bestS + span);
+  }
+  if (bestS < 0) return null;
+  return { s: bestS, sum: bestSum, leftCost: bestL, rightCost: bestR };
+}
+
+function evalBestSplit(flat, blk) {
+  const r = findBestSplit(flat, blk.a, blk.b);
+  if (!r) { blk.bestS = -1; blk.bestSaving = 0; return; }
+  blk.bestS = r.s;
+  blk.bestSaving = blk.cost - r.sum;
+  blk.bestLeftCost = r.leftCost;
+  blk.bestRightCost = r.rightCost;
+}
+
+// Greedy: mulai 1 blok, belah blok dengan penghematan terbesar sampai
+// maks blok atau tidak ada penghematan. Best split tiap blok di-cache;
+// hanya 2 blok baru yang dievaluasi ulang tiap belahan.
+function splitBlocks(flat, maxBlocks) {
+  const T = flat.tLit.length;
+  const { litFreq, distFreq } = rangeFreq(flat, 0, T);
+  const root = { a: 0, b: T, cost: blockCostFromFreq(litFreq, distFreq), bestS: -1, bestSaving: 0 };
+  evalBestSplit(flat, root);
+  const blocks = [root];
+  while (blocks.length < maxBlocks) {
+    let bi = -1, bestSaving = 0;
+    for (let i = 0; i < blocks.length; i++) {
+      if (blocks[i].bestSaving > bestSaving) { bestSaving = blocks[i].bestSaving; bi = i; }
+    }
+    if (bi < 0) break;
+    const blk = blocks[bi];
+    const left = { a: blk.a, b: blk.bestS, cost: blk.bestLeftCost, bestS: -1, bestSaving: 0 };
+    const right = { a: blk.bestS, b: blk.b, cost: blk.bestRightCost, bestS: -1, bestSaving: 0 };
+    blocks.splice(bi, 1, left, right);
+    evalBestSplit(flat, left);
+    evalBestSplit(flat, right);
+  }
+  return blocks;
+}
+
+// Deflate optimal: parse awal full-stream (fixed) -> split adaptif maks 20
+// blok -> tiap blok 5 iterasi (iter 0 = slice token awal, 1..4 re-parse
+// entropi teredam), dilacak bit eksaknya; safety net zlib level 9.
 function deflateOptimal(data, z6, bpp, rowStride) {
   const MAX_CHAIN = 64;
-  const BLOCK = 262144;
+  const MAX_BLOCKS = 20;
   const NUM_ITER = 5;
   const w = new BitWriter();
   w.bits(0x78, 8);
   w.bits(0x9c, 8);
   const n = data.length;
   const allMatches = computeMatches(data, MAX_CHAIN, bpp, rowStride);
-  let pos = 0;
-  while (pos < n) {
-    const end = Math.min(n, pos + BLOCK);
-    const chunk = data.subarray(pos, end);
-    const isFinal = end >= n;
-    let costLit = FIXED_LIT_LEN;
-    let costDist = FIXED_DIST_LEN;
-    let prevCostLit = null;
-    let prevCostDist = null;
+  const initTok = optimalParse(data, allMatches, 0, FIXED_LIT_LEN, FIXED_DIST_LEN, allMatches.same);
+  const flat = tokensToFlat(initTok);
+  const blocks = splitBlocks(flat, MAX_BLOCKS);
+  for (const blk of blocks) {
+    const byteStart = flat.tBytes[blk.a];
+    const byteEnd = flat.tBytes[blk.b];
+    const chunk = data.subarray(byteStart, byteEnd);
+    const isFinal = byteEnd >= n;
+    const tokens0 = initTok.slice(blk.a, blk.b);
     let bestBits = Infinity;
     let bestTok = null;
     let bestDyn = false;
-    for (let it = 0; it < NUM_ITER; it++) {
-      const tokens = optimalParse(chunk, allMatches, pos, costLit, costDist, allMatches.same);
+    // Iterasi 0: token awal (tanpa parse ulang).
+    let prevCostLit = null;
+    let prevCostDist = null;
+    let costLit = null;
+    let costDist = null;
+    {
+      const { litFreq, distFreq } = tokenFreq(tokens0);
+      const { fixed, dyn } = blockBitsFromFreq(litFreq, distFreq);
+      if (fixed < bestBits) { bestBits = fixed; bestTok = tokens0; bestDyn = false; }
+      if (dyn < bestBits) { bestBits = dyn; bestTok = tokens0; bestDyn = true; }
+      const e = entropyCosts(litFreq, distFreq);
+      prevCostLit = e.lit;
+      prevCostDist = e.dist;
+      costLit = e.lit;
+      costDist = e.dist;
+    }
+    for (let it = 1; it < NUM_ITER; it++) {
+      const tokens = optimalParse(chunk, allMatches, byteStart, costLit, costDist, allMatches.same);
       const { litFreq, distFreq } = tokenFreq(tokens);
       const { fixed, dyn } = blockBitsFromFreq(litFreq, distFreq);
       if (fixed < bestBits) { bestBits = fixed; bestTok = tokens; bestDyn = false; }
       if (dyn < bestBits) { bestBits = dyn; bestTok = tokens; bestDyn = true; }
       if (it === NUM_ITER - 1) break;
-      const { lit, dist } = entropyCosts(litFreq, distFreq);
-      if (it >= 1) {
-        for (let s = 0; s < 288; s++) lit[s] = 0.6 * lit[s] + 0.4 * prevCostLit[s];
-        for (let c = 0; c < 30; c++) dist[c] = 0.6 * dist[c] + 0.4 * prevCostDist[c];
-      }
-      prevCostLit = lit;
-      prevCostDist = dist;
-      costLit = lit;
-      costDist = dist;
+      const e = entropyCosts(litFreq, distFreq);
+      for (let s = 0; s < 288; s++) e.lit[s] = 0.6 * e.lit[s] + 0.4 * prevCostLit[s];
+      for (let c = 0; c < 30; c++) e.dist[c] = 0.6 * e.dist[c] + 0.4 * prevCostDist[c];
+      prevCostLit = e.lit;
+      prevCostDist = e.dist;
+      costLit = e.lit;
+      costDist = e.dist;
     }
     encodeBlockInto(w, bestTok, bestDyn, isFinal);
-    pos = end;
   }
   const body = w.result();
   const adler = adler32(data);
